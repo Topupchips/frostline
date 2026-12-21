@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from frostline import cli, device, domain, message, model, people, report, secrets, signins
+from frostline import cli, device, domain, message, model, network, people, report, secrets, signins, threats
 from frostline.core import Finding
 
 EX = Path(__file__).parent.parent / "examples"
@@ -199,3 +199,51 @@ def test_cli(tmp_path, monkeypatch, capsys):
     assert cli.main(["message", str(EX / "fake_invoice.eml")]) == 1
     assert "LIKELY A SCAM" in capsys.readouterr().out
     assert cli.main(["check", "--no-questions", "--domain", "nope"]) == 2
+
+
+def kev(product, vendor="Acme", day="2026-12-10", ransom="Unknown"):
+    return {"cveID": "CVE-2026-1", "vendorProject": vendor, "product": product, "dateAdded": day, "knownRansomwareCampaignUse": ransom}
+
+
+@pytest.mark.parametrize("program,vendor,product,want", [
+    ("Google Chrome", "Google", "Chrome", True), ("7-Zip 24.09 (x64)", "7-Zip", "7-Zip", True),
+    ("Microsoft SharePoint Server 2019", "Microsoft", "SharePoint", True), ("Chromecast Setup", "Google", "Chrome", False),
+    ("Windows Terminal", "Microsoft", "Windows", False), ("Notes", "Acme", "Multiple Products", False),
+    ("libreoffice-core", "Drupal", "Core", False), ("WinRAR 7", "RARLAB", "WinRAR", True)])
+def test_program_matching(program, vendor, product, want):
+    assert threats.matches(program, vendor, product) is want
+
+
+def test_threats():
+    from datetime import date
+    now = date(2026, 12, 21)
+    feed = {"vulnerabilities": [kev("Chrome", "Google"), kev("WinRAR", "RARLAB", ransom="Known"), kev("Zoom", "Zoom", "2020-01-01")]}
+    f = threats.check(["Google Chrome", "WinRAR 7", "Zoom"], feed, today=now)
+    assert levels(f) == ["medium", "high"]
+    assert levels(threats.check(["Zoom"], feed, today=now)) == ["ok"]
+    assert levels(threats.check([], feed, today=now)) == ["info"]
+
+
+@pytest.mark.parametrize("bad", ["8.8.8.0/24", "10.0.0.0/8", "0.0.0.0/0", "2001:db8::/120", "192.168.0.0/15"])
+def test_only_small_private_networks(bad):
+    with pytest.raises(ValueError):
+        network.target(bad)
+
+
+def test_network():
+    f = network.check(network.target("192.168.1.0/29"), lambda ip, port: (ip, port) == ("192.168.1.3", 3389))
+    assert levels(f) == ["high"] and "192.168.1.3" in f[0].title
+
+
+def test_network_needs_permission(capsys):
+    assert cli.main(["check", "--network", "192.168.1.0/24"]) == 2
+    assert "--i-have-permission" in capsys.readouterr().err
+
+
+def test_compare(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(device, "check_all", lambda: [Finding("a", "high", "old one")])
+    r = str(tmp_path / "r.json")
+    cli.main(["check", "--no-questions", "--out", r])
+    monkeypatch.setattr(device, "check_all", lambda: [Finding("a", "high", "old one"), Finding("a", "high", "fresh one")])
+    cli.main(["check", "--no-questions", "--compare", r, "--out", r])
+    assert capsys.readouterr().out.split("New since last time:")[1].split("Saved")[0].strip() == "- fresh one"

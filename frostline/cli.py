@@ -1,7 +1,8 @@
 import argparse
+import json
 import sys
 
-from . import device, domain, message, model, people, report, secrets, signins
+from . import device, domain, message, model, network, people, report, secrets, signins, threats
 from .core import Finding, sort
 
 
@@ -12,6 +13,11 @@ def parser():
     c.add_argument("--domain", help="your company's domain, like yourcompany.ca")
     c.add_argument("--folder", help="a folder to search for leaked passwords and keys")
     c.add_argument("--signins", help="a sign-in log (CSV)")
+    c.add_argument("--threats", action="store_true", help="compare your programs with the flaws attackers are using right now")
+    c.add_argument("--programs", help="a text file of programs, one per line, to use with --threats")
+    c.add_argument("--network", nargs="?", const="", metavar="RANGE", help="check every device on your own network, like 192.168.1.0/24")
+    c.add_argument("--i-have-permission", action="store_true", help="confirm you own this network or may test it")
+    c.add_argument("--compare", help="an earlier .json report, to see what is new")
     c.add_argument("--no-questions", action="store_true", help="skip the yes/no questions")
     c.add_argument("--ai", action="store_true", help="have the local model write a plan")
     c.add_argument("--out", default="frostline-report.html", help="where to save the report (.html or .json)")
@@ -22,8 +28,28 @@ def parser():
     return p
 
 
+def whats_new(found, path):
+    with open(path, encoding="utf-8") as f:
+        old = {x["title"] for x in json.load(f)["findings"]}
+    return [f for f in found if f.level in ("high", "medium") and f.title not in old]
+
+
 def run_check(a):
+    net = None
+    if a.network is not None:
+        if not a.i_have_permission:
+            raise ValueError("a network check needs --i-have-permission. Only test networks you own or are allowed to test")
+        net = network.target(a.network)
     found = device.check_all()
+    if net:
+        found += network.check(net)
+    if a.threats or a.programs:
+        if a.programs:
+            with open(a.programs, encoding="utf-8") as f:
+                programs = [x.strip() for x in f if x.strip()]
+        else:
+            programs = threats.installed()
+        found += threats.check(programs, threats.download())
     if a.domain:
         found += domain.check_all(a.domain)
     if a.folder:
@@ -32,6 +58,7 @@ def run_check(a):
         found += signins.check(a.signins)
     if not a.no_questions:
         found += people.check()
+    new = whats_new(found, a.compare) if a.compare else []
     plan = ""
     if a.ai:
         try:
@@ -39,6 +66,10 @@ def run_check(a):
         except model.ModelError as e:
             print(f"No AI plan this time: {e}\n", file=sys.stderr)
     print(report.text(found))
+    if a.compare:
+        print("\nNew since last time:" if new else "\nNothing new since last time.")
+        for f in new:
+            print("- " + f.title)
     if plan:
         print("\nPLAN (from the AI on this computer)\n" + plan)
     report.save(found, a.out, plan)
